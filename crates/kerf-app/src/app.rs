@@ -401,6 +401,10 @@ pub enum Action {
 pub struct KerfApp {
     pub doc: Document,
     pub view: View,
+    /// The playhead the timeline draws (see `follow`).
+    pub playhead: crate::follow::Playhead,
+    /// Waveform tiles for scrolling by fractions of a pixel (see `wave_tiles`).
+    pub wave_tiles: crate::timeline::WaveTiles,
     pub sel: Selection,
     pub cursor: Frame,
     pub clipboard: Option<Clipboard>,
@@ -458,6 +462,8 @@ impl KerfApp {
                 ..Project::default()
             }),
             view: View::default(),
+            playhead: Default::default(),
+            wave_tiles: Default::default(),
             sel: Selection::default(),
             cursor: 0,
             clipboard: None,
@@ -3305,6 +3311,15 @@ impl KerfApp {
 impl eframe::App for KerfApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // First thing in the frame, so the playhead advances on the frame's
+        // rhythm rather than on however long the work before it took.
+        let playback = self.player.playback();
+        let refresh = ctx
+            .input(|i| i.viewport().monitor_refresh_rate)
+            .filter(|hz| *hz >= 20.0)
+            .map(|hz| 1.0 / hz as f64);
+        self.playhead
+            .tick(std::time::Instant::now(), playback, refresh);
 
         // Close requests (window X) go through the unsaved-changes check.
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -3446,6 +3461,14 @@ impl KerfApp {
             hook.frames += 1;
         }
         if hook.frames == 10 {
+            // A zoom to show (frames per point), for any scenario.
+            if let Some(spp) = std::env::var("KERF_SCREENSHOT_SPP")
+                .ok()
+                .and_then(|s| s.parse().ok())
+            {
+                self.view.spp = spp;
+                self.view.clamp();
+            }
             let action = match std::env::var("KERF_SCREENSHOT_DIALOG").as_deref() {
                 Ok("cache") => Some(Action::AudioCache),
                 Ok("detect") => Some(Action::DetectSongs),
@@ -3491,6 +3514,12 @@ impl KerfApp {
                 Ok("loop") => {
                     self.loop_playback = true;
                     None
+                }
+                // Play with the playhead centred (with KERF_SCREENSHOT_AFTER,
+                // to catch the view scrolling).
+                Ok("follow") => {
+                    self.prefs.follow = crate::prefs::FollowMode::Center;
+                    Some(Action::PlayStop)
                 }
                 Ok("recover") => {
                     if let Some(Dialog::Recover(orphans)) = &mut self.dialog {

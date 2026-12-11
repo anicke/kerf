@@ -6,6 +6,7 @@ mod assistant;
 mod audio;
 mod compare_ui;
 mod detect_ui;
+mod follow;
 mod history_panel;
 mod icons;
 mod jobs;
@@ -18,6 +19,7 @@ mod recovery;
 mod shortcuts_ui;
 mod stats_panel;
 mod timeline;
+mod wave_tiles;
 
 fn main() -> eframe::Result {
     let files: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();

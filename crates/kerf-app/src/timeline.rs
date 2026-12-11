@@ -6,9 +6,10 @@ use eframe::egui::{
     Sense, Shape, Stroke, UiBuilder,
 };
 use kerf_core::edit;
-use kerf_core::project::{Clip, ClipId, FadeShape, MarkerId, Project};
+use kerf_core::project::{Clip, ClipId, FadeShape, MarkerId, Project, Source};
 use kerf_core::util::{db_to_gain, format_time, format_time_as, gain_to_db, TimeFormat};
 use kerf_core::{Frame, Samples, TrackId};
+use std::sync::Arc;
 
 use crate::app::{Action, Dialog, KerfApp};
 
@@ -117,6 +118,8 @@ struct Geo {
     /// Amplitude zoom and dB scale for waveforms.
     vzoom: f32,
     db: bool,
+    /// Where to draw the playhead (frame).
+    playhead: f64,
 }
 
 impl Geo {
@@ -309,10 +312,20 @@ pub fn show(app: &mut KerfApp, ui: &mut egui::Ui) {
     let max_v = (tops[n_tracks] - lanes.height()).max(0.0);
     app.view.vscroll = app.view.vscroll.clamp(0.0, max_v);
 
+    use crate::prefs::FollowMode;
+    let ppp = ctx.pixels_per_point();
+    // Smoothed while playing (see `follow::Playhead`).
+    let ph = app
+        .playhead
+        .position()
+        .unwrap_or(app.player.position() as f64);
+    let following = app.player.is_playing() && app.drag.is_none();
+    let centring =
+        following && !app.player.is_scrubbing() && app.prefs.follow == FollowMode::Center;
+
     // Follow the playhead: by pages, or keeping it centred.
-    if app.player.is_playing() && app.drag.is_none() {
-        use crate::prefs::FollowMode;
-        let ph = app.player.position() as f64;
+    let scroll_before = app.view.scroll;
+    if following {
         let visible = app.view.visible_frames();
         match app.prefs.follow {
             FollowMode::Page => {
@@ -330,12 +343,38 @@ pub fn show(app: &mut KerfApp, ui: &mut egui::Ui) {
         }
     }
 
-    // Draw at whole physical pixels: while scrolling (smoothly, or keeping
-    // the playhead centred) every waveform column then keeps its shape and
-    // only moves, instead of shimmering as its samples shift.
-    let px_frames = app.view.spp / ctx.pixels_per_point() as f64;
-    let draw_scroll = (app.view.scroll / px_frames).round() * px_frames;
-
+    // While the view follows the playhead, keeping it centred, it scrolls by
+    // fractions of a pixel, so it moves exactly as far each refresh at any
+    // zoom, with the waveform drawn from tiles (see `wave_tiles`); the
+    // playhead stays put. Otherwise it is drawn at whole physical pixels,
+    // where columns drawn directly are sharpest.
+    let px_frames = app.view.spp / ppp as f64;
+    let steady_zoom = app.wave_tiles.begin_frame(px_frames);
+    let scrolling = centring && app.view.scroll != scroll_before;
+    let draw_scroll = if scrolling {
+        app.view.scroll
+    } else {
+        (app.view.scroll / px_frames).round() * px_frames
+    };
+    // Pixels the view moves each refresh.
+    let speed = app
+        .playhead
+        .advance()
+        .map_or(0.0, |a| (a / px_frames).abs());
+    // Past this tiles would hardly be shown twice (and motion that fast looks
+    // smooth anyway).
+    const MAX_TILE_SPEED: f64 = 64.0;
+    let tiles = (scrolling && steady_zoom && speed <= MAX_TILE_SPEED).then(|| {
+        // Softened as much as the eye blurs the motion anyway (a display
+        // holds each frame, so it sees the waveform smeared across the
+        // distance it moves), up to where the shimmer of fine detail
+        // crossing pixels is gone; in 64ths, so tiles are not redrawn for
+        // the slightest change.
+        (0.25 * (speed / 2.0).min(1.0) * 64.0).round() as f32 / 64.0
+    });
+    if !centring {
+        app.wave_tiles.clear();
+    }
     let geo = Geo {
         ruler: Rect::from_min_max(
             pos2(lanes.left(), full.top()),
@@ -353,6 +392,7 @@ pub fn show(app: &mut KerfApp, ui: &mut egui::Ui) {
         tops,
         vzoom: app.view.vzoom,
         db: app.view.db_scale,
+        playhead: ph,
     };
 
     // Interaction regions (headers are handled per track below).
@@ -443,7 +483,11 @@ pub fn show(app: &mut KerfApp, ui: &mut egui::Ui) {
         // Bodies first, then fade curves and handles for every clip on top, so
         // overlapping clips show both halves of a crossfade.
         for c in &t.clips {
-            draw_clip(&lane_painter, p, c, row, &geo, audible);
+            let tiles = tiles.map(|soften| Tiled {
+                cache: &mut app.wave_tiles,
+                soften,
+            });
+            draw_clip(&lane_painter, tiles, p, c, row, &geo, audible);
         }
         for c in &t.clips {
             draw_clip_overlay(&lane_painter, c, row, &geo, app.sel.clip == Some(c.id));
@@ -524,7 +568,7 @@ pub fn show(app: &mut KerfApp, ui: &mut egui::Ui) {
     let cx = geo.x(app.cursor as f64);
     lane_painter.vline(cx, full_lanes_y, Stroke::new(1.0, CURSOR));
     if app.player.is_playing() {
-        let px = geo.x(app.player.position() as f64);
+        let px = geo.x(geo.playhead);
         lane_painter.vline(px, full_lanes_y, Stroke::new(2.0, PLAYHEAD));
     }
 
@@ -912,7 +956,8 @@ fn marker_at(p: &Project, geo: &Geo, x: f32) -> Option<MarkerId> {
 /// playhead line while playing, or the cursor's handle at the bottom.
 fn on_playhead_handle(app: &KerfApp, geo: &Geo, pos: Pos2) -> bool {
     let near = |f: Frame| (geo.x(f as f64) - pos.x).abs() <= 6.0;
-    (app.player.is_playing() && near(app.player.position()))
+    let on_playhead = (geo.x(geo.playhead) - pos.x).abs() <= 6.0;
+    (app.player.is_playing() && on_playhead)
         || (near(app.cursor) && pos.y >= geo.ruler.bottom() - 10.0)
 }
 
@@ -1195,7 +1240,7 @@ fn draw_ruler(
         Stroke::NONE,
     ));
     if app.player.is_playing() {
-        let px = geo.x(app.player.position() as f64);
+        let px = geo.x(geo.playhead);
         rp.vline(px, r.y_range(), Stroke::new(2.0, PLAYHEAD));
     }
     painter.hline(
@@ -1205,7 +1250,15 @@ fn draw_ruler(
     );
 }
 
-fn draw_clip(painter: &egui::Painter, p: &Project, c: &Clip, row: Rect, geo: &Geo, audible: bool) {
+fn draw_clip(
+    painter: &egui::Painter,
+    tiles: Option<Tiled>,
+    p: &Project,
+    c: &Clip,
+    row: Rect,
+    geo: &Geo,
+    audible: bool,
+) {
     let x0 = geo.x(c.position as f64);
     let x1 = geo.x(c.end() as f64);
     let clip_area = painter.clip_rect();
@@ -1242,7 +1295,6 @@ fn draw_clip(painter: &egui::Painter, p: &Project, c: &Clip, row: Rect, geo: &Ge
     let sc = buf.num_channels();
     let ch_h = wave.height() / sc as f32;
     let color = if audible { WAVE } else { WAVE_MUTED };
-    let fades = c.has_active_fades();
     let vis0 = x0.max(clip_area.left()).floor();
     let vis1 = x1.min(clip_area.right()).ceil();
 
@@ -1255,7 +1307,9 @@ fn draw_clip(painter: &egui::Painter, p: &Project, c: &Clip, row: Rect, geo: &Ge
         );
     }
 
-    if geo.spp >= 1.0 {
+    if let Some(tiles) = tiles.filter(|_| geo.spp >= 1.0) {
+        draw_wave_tiles(painter, tiles, src, c, wave, geo, color, vis0, vis1);
+    } else if geo.spp >= 1.0 {
         // One column per physical pixel, on a fixed grid of the timeline
         // (column k covers frames k·w .. (k+1)·w), so scrolling moves the
         // columns without changing what each one shows.
@@ -1264,35 +1318,12 @@ fn draw_clip(painter: &egui::Painter, p: &Project, c: &Clip, row: Rect, geo: &Ge
         let fpc = geo.spp / ppp as f64;
         let mut mesh = Mesh::default();
         for (px, f_a) in wave_columns(geo, vis0, vis1, ppp) {
-            let s0 = (f_a - c.position as f64 + c.source_start as f64).max(c.source_start as f64);
-            let s1 =
-                (f_a + fpc - c.position as f64 + c.source_start as f64).min(c.source_end() as f64);
-            if s1 > s0 {
-                let i0 = s0.floor() as usize;
-                let i1 = (s1.ceil() as usize).max(i0 + 1);
-                let g = if fades {
-                    c.gain_at_source(((i0 + i1) / 2) as i64)
-                } else {
-                    c.gain
-                };
-                for ch in 0..sc {
-                    let (lo, hi) = src.peaks.min_max(buf, ch, i0, i1);
-                    let (lo, hi) = (lo * g, hi * g);
-                    let mid = wave.top() + ch_h * (ch as f32 + 0.5);
-                    let half = ch_h * 0.5 - 1.0;
-                    let y_hi = mid - geo.amp(hi) * half;
-                    let y_lo = (mid - geo.amp(lo) * half).max(y_hi + 1.0);
-                    let col = if hi > 1.0 || lo < -1.0 {
-                        CLIPPED
-                    } else {
-                        color
-                    };
-                    mesh.add_colored_rect(
-                        Rect::from_min_max(pos2(px, y_hi), pos2(px + col_w, y_lo)),
-                        col,
-                    );
-                }
-            }
+            wave_column(src, c, f_a, fpc, wave, geo, color, |y_hi, y_lo, col| {
+                mesh.add_colored_rect(
+                    Rect::from_min_max(pos2(px, y_hi), pos2(px + col_w, y_lo)),
+                    col,
+                );
+            });
         }
         painter.add(Shape::mesh(mesh));
     } else {
@@ -1332,6 +1363,141 @@ fn draw_clip(painter: &egui::Painter, p: &Project, c: &Clip, row: Rect, geo: &Ge
     );
 }
 
+/// The waveform column covering timeline frames `f_a .. f_a + fpc` of clip
+/// `c` in `wave`: for each channel, `each(top, bottom, colour)` (screen y);
+/// nothing where the column is outside the clip.
+#[allow(clippy::too_many_arguments)]
+fn wave_column(
+    src: &Source,
+    c: &Clip,
+    f_a: f64,
+    fpc: f64,
+    wave: Rect,
+    geo: &Geo,
+    color: Color32,
+    mut each: impl FnMut(f32, f32, Color32),
+) {
+    let s0 = (f_a - c.position as f64 + c.source_start as f64).max(c.source_start as f64);
+    let s1 = (f_a + fpc - c.position as f64 + c.source_start as f64).min(c.source_end() as f64);
+    if s1 <= s0 {
+        return;
+    }
+    let buf = &src.audio;
+    let sc = buf.num_channels();
+    let ch_h = wave.height() / sc as f32;
+    let i0 = s0.floor() as usize;
+    let i1 = (s1.ceil() as usize).max(i0 + 1);
+    let g = if c.has_active_fades() {
+        c.gain_at_source(((i0 + i1) / 2) as i64)
+    } else {
+        c.gain
+    };
+    for ch in 0..sc {
+        let (lo, hi) = src.peaks.min_max(buf, ch, i0, i1);
+        let (lo, hi) = (lo * g, hi * g);
+        let mid = wave.top() + ch_h * (ch as f32 + 0.5);
+        let half = ch_h * 0.5 - 1.0;
+        let y_hi = mid - geo.amp(hi) * half;
+        let y_lo = (mid - geo.amp(lo) * half).max(y_hi + 1.0);
+        let col = if hi > 1.0 || lo < -1.0 {
+            CLIPPED
+        } else {
+            color
+        };
+        each(y_hi, y_lo, col);
+    }
+}
+
+/// What a waveform tile shows: drawn again when any of it changes.
+#[derive(Clone, PartialEq)]
+pub struct WaveParams {
+    clip: Clip,
+    /// The source's audio (sources never change; edits make new ones).
+    source: usize,
+    /// Frames per physical pixel.
+    fpc: f64,
+    /// The waveform's top below the tile's (within a pixel) and its height,
+    /// in physical pixels.
+    top: f32,
+    height: f32,
+    vzoom: f32,
+    db: bool,
+    color: Color32,
+    soften: f32,
+}
+
+pub type WaveTiles = crate::wave_tiles::WaveTiles<WaveParams>;
+
+/// Waveforms drawn from tiles: the cache, and how much to soften them
+/// (see [`soften`](crate::wave_tiles::soften)).
+struct Tiled<'a> {
+    cache: &'a mut WaveTiles,
+    soften: f32,
+}
+
+/// The waveform of `c` between screen x `vis0` and `vis1`, from tiles drawn
+/// at the exact scroll (see `wave_tiles`). The columns are the ones
+/// [`wave_columns`] gives, each in the texel its physical pixel would be.
+#[allow(clippy::too_many_arguments)]
+fn draw_wave_tiles(
+    painter: &egui::Painter,
+    Tiled { cache, soften }: Tiled,
+    src: &Arc<Source>,
+    c: &Clip,
+    wave: Rect,
+    geo: &Geo,
+    color: Color32,
+    vis0: f32,
+    vis1: f32,
+) {
+    use crate::wave_tiles::{fill_column, PAD, TILE};
+    let ctx = painter.ctx();
+    let ppp = ctx.pixels_per_point();
+    let fpc = geo.spp / ppp as f64;
+    // Tiles start on whole physical pixels vertically, so rows map to texels.
+    let top_px = (wave.top() * ppp).floor();
+    let rows = ((wave.bottom() * ppp).ceil() - top_px).max(1.0) as usize;
+    let width = TILE as usize + 2 * PAD;
+    let cols = grid_range(geo, vis0, vis1, fpc);
+    if cols.is_empty() {
+        return;
+    }
+    let params = WaveParams {
+        clip: c.clone(),
+        source: Arc::as_ptr(src) as usize,
+        fpc,
+        top: wave.top() * ppp - top_px,
+        height: wave.height() * ppp,
+        vzoom: geo.vzoom,
+        db: geo.db,
+        color,
+        soften,
+    };
+    let uv = Rect::from_min_max(
+        pos2(PAD as f32 / width as f32, 0.0),
+        pos2((PAD + TILE as usize) as f32 / width as f32, 1.0),
+    );
+    for t in cols.start.div_euclid(TILE)..=(cols.end - 1).div_euclid(TILE) {
+        let first = t * TILE - PAD as i64;
+        let texture = cache.get(ctx, c.id, t, &params, [width, rows], |img| {
+            for i in 0..width {
+                let f_a = (first + i as i64) as f64 * fpc;
+                wave_column(src, c, f_a, fpc, wave, geo, color, |y_hi, y_lo, col| {
+                    let to_row = |y: f32| y * ppp - top_px;
+                    fill_column(img, i, to_row(y_hi), to_row(y_lo), col);
+                });
+            }
+            crate::wave_tiles::soften(img, soften);
+        });
+        let x = geo.x((t * TILE) as f64 * fpc);
+        let rect = Rect::from_min_size(
+            pos2(x, top_px / ppp),
+            vec2(TILE as f32 / ppp, rows as f32 / ppp),
+        );
+        painter.image(texture, rect, uv, Color32::WHITE);
+    }
+}
+
 /// Waveform columns between screen x `vis0` and `vis1`: one per physical
 /// pixel, as (x, first timeline frame), on a fixed grid of the timeline so
 /// that scrolling moves columns without changing what they show.
@@ -1341,13 +1507,19 @@ fn wave_columns(
     vis1: f32,
     ppp: f32,
 ) -> impl Iterator<Item = (f32, f64)> + '_ {
-    let fpc = geo.spp / ppp as f64;
-    let k0 = (geo.frame_f(vis0) / fpc).floor() as i64;
-    let k1 = (geo.frame_f(vis1) / fpc).ceil() as i64;
-    (k0..k1).map(move |k| {
-        let f = k as f64 * fpc;
-        ((geo.x(f) * ppp).round() / ppp, f)
-    })
+    timeline_grid(geo, vis0, vis1, geo.spp / ppp as f64)
+        .map(move |f| ((geo.x(f) * ppp).round() / ppp, f))
+}
+
+/// Frames `k·step` covering screen x `x0..x1`: points on a grid of the
+/// timeline, which scrolling moves without changing.
+fn timeline_grid(geo: &Geo, x0: f32, x1: f32, step: f64) -> impl Iterator<Item = f64> {
+    grid_range(geo, x0, x1, step).map(move |k| k as f64 * step)
+}
+
+/// Indices `k` of the grid points `k·step` covering screen x `x0..x1`.
+fn grid_range(geo: &Geo, x0: f32, x1: f32, step: f64) -> std::ops::Range<i64> {
+    (geo.frame_f(x0) / step).floor() as i64..(geo.frame_f(x1) / step).ceil() as i64
 }
 
 /// Fade envelope, fade handles and selection outline, drawn above all clip bodies.
@@ -1370,14 +1542,14 @@ fn draw_clip_overlay(painter: &egui::Painter, c: &Clip, row: Rect, geo: &Geo, se
     if c.has_active_fades() {
         let gmax = c.gain.max(1e-6);
         let mut pts = Vec::new();
-        let mut px = x0.max(clip_area.left()).floor();
-        let end = x1.min(clip_area.right()).ceil();
-        while px <= end {
-            let src_f = (geo.frame_f(px) - c.position as f64 + c.source_start as f64) as i64;
+        // Every 3 px, on a grid of the timeline so the curve keeps its shape
+        // as it scrolls.
+        let (from, to) = (x0.max(clip_area.left()), x1.min(clip_area.right()) + 3.0);
+        for f in timeline_grid(geo, from, to, 3.0 * geo.spp) {
+            let src_f = (f - c.position as f64 + c.source_start as f64) as i64;
             let src_f = src_f.clamp(c.source_start as i64, c.source_end() as i64 - 1);
             let g = c.gain_at_source(src_f) / gmax;
-            pts.push(pos2(px, wave.bottom() - g * wave.height()));
-            px += 3.0;
+            pts.push(pos2(geo.x(f), wave.bottom() - g * wave.height()));
         }
         painter.add(Shape::line(pts, Stroke::new(1.5, FADE)));
     }
@@ -1659,6 +1831,7 @@ mod tests {
             tops,
             vzoom: 1.0,
             db: false,
+            playhead: 0.0,
         }
     }
 

@@ -24,7 +24,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
@@ -108,6 +108,45 @@ pub struct Shared {
     scrub_target: AtomicU64,
 }
 
+/// The audio clock, sent by the output after each buffer it plays: project
+/// frame `pos` is heard at `at`, and playback moves `vel` project frames a
+/// second. Exact to the device's own timing, not just to the last buffer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AudioClock {
+    pub(crate) gen: u32,
+    pub pos: f64,
+    pub at: Instant,
+    pub vel: f64,
+}
+
+impl AudioClock {
+    /// Where playback is at `t`. Past a stalled callback it holds rather than
+    /// running off.
+    pub fn at(&self, t: Instant) -> f64 {
+        let dt = match t.checked_duration_since(self.at) {
+            Some(d) => d.as_secs_f64().min(0.1),
+            None => -self.at.duration_since(t).as_secs_f64(),
+        };
+        self.pos + dt * self.vel
+    }
+}
+
+/// What the UI needs to draw the playhead (see `follow::Playhead`).
+#[derive(Clone, Copy, Debug)]
+pub struct Playback {
+    /// The audio clock; until the output has played the current playback,
+    /// the last reported position, moving at the requested speed from now.
+    pub clock: AudioClock,
+    /// Project frames a second at normal speed.
+    pub rate: f64,
+}
+
+/// What the output reports back to the UI.
+struct Taps {
+    loudness: Consumer<f64>,
+    clock: Consumer<AudioClock>,
+}
+
 pub struct Player {
     stream: Option<cpal::Stream>,
     tx: Option<Sender<Cmd>>,
@@ -125,7 +164,9 @@ pub struct Player {
     speed: f64,
     scrubbing: bool,
     /// 100 ms K-weighted energies of what is heard, for the live loudness meter.
-    loudness: Option<Consumer<f64>>,
+    taps: Option<Taps>,
+    /// The newest audio clock reading taken from the taps.
+    clock: Option<AudioClock>,
 }
 
 /// Output devices as `(id, description)`.
@@ -160,7 +201,8 @@ impl Default for Player {
             fallback_note: None,
             speed: 1.0,
             scrubbing: false,
-            loudness: None,
+            taps: None,
+            clock: None,
         }
     }
 }
@@ -172,9 +214,9 @@ impl Player {
         device: &cpal::Device,
         config: &cpal::StreamConfig,
         format: cpal::SampleFormat,
-    ) -> Result<(cpal::Stream, Sender<Cmd>, Consumer<f64>), String> {
+    ) -> Result<(cpal::Stream, Sender<Cmd>, Taps), String> {
         let (tx, rx) = channel();
-        let (feeder, output, loudness) = pipeline(
+        let (feeder, output, taps) = pipeline(
             rx,
             self.shared.clone(),
             config.sample_rate,
@@ -192,7 +234,7 @@ impl Player {
             .name("kerf-playback-feeder".into())
             .spawn(move || feeder.run())
             .map_err(|e| e.to_string())?;
-        Ok((stream, tx, loudness))
+        Ok((stream, tx, taps))
     }
 
     pub fn is_playing(&self) -> bool {
@@ -212,6 +254,30 @@ impl Player {
         self.shared.position.load(Ordering::Relaxed)
     }
 
+    /// Where playback is, for drawing the playhead; `None` unless playing
+    /// (scrubbing follows the mouse, so it isn't smoothed either).
+    pub fn playback(&mut self) -> Option<Playback> {
+        if !self.is_playing() || self.scrubbing || self.stream_project_rate == 0 {
+            return None;
+        }
+        if let Some(Taps { clock: rx, .. }) = &mut self.taps {
+            while let Ok(c) = rx.pop() {
+                self.clock = Some(c);
+            }
+        }
+        let gen = self.shared.generation.load(Ordering::Acquire);
+        let rate = self.stream_project_rate as f64;
+        // Until the output has played this playback (just started, sought or
+        // edited), go by the last reported position.
+        let clock = self.clock.filter(|c| c.gen == gen).unwrap_or(AudioClock {
+            gen,
+            pos: self.position() as f64,
+            at: Instant::now(),
+            vel: rate * self.speed,
+        });
+        Some(Playback { clock, rate })
+    }
+
     /// Times the read-ahead ran dry since the stream started (should stay 0).
     #[allow(dead_code)]
     pub fn underruns(&self) -> u64 {
@@ -221,7 +287,7 @@ impl Player {
     /// Hand `f` each 100 ms K-weighted energy of the output heard since the
     /// last call (see `kerf_core::analysis::Loudness`).
     pub fn take_loudness(&mut self, mut f: impl FnMut(f64)) {
-        if let Some(rx) = &mut self.loudness {
+        if let Some(Taps { loudness: rx, .. }) = &mut self.taps {
             while let Ok(z) = rx.pop() {
                 f(z);
             }
@@ -397,7 +463,7 @@ impl Player {
         if let Some(n) = self.buffer_frames {
             config.buffer_size = cpal::BufferSize::Fixed(n);
         }
-        let (stream, tx, loudness) = match self.open_stream(&device, &config, format) {
+        let (stream, tx, taps) = match self.open_stream(&device, &config, format) {
             Ok(ok) => ok,
             Err(e) if self.buffer_frames.is_some() => {
                 // Not every device accepts every buffer size: fall back.
@@ -412,7 +478,7 @@ impl Player {
         stream.play().map_err(|e| e.to_string())?;
         self.stream = Some(stream);
         self.tx = Some(tx);
-        self.loudness = Some(loudness);
+        self.taps = Some(taps);
         self.stream_project_rate = project_rate;
         self.device_rate = config.sample_rate;
         Ok(())
@@ -430,7 +496,15 @@ where
     device
         .build_output_stream(
             *config,
-            move |data: &mut [T], _: &cpal::OutputCallbackInfo| output.fill(data),
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+                let ts = info.timestamp();
+                // Some backends report nonsense; no output buffers half a second.
+                let latency = ts
+                    .playback
+                    .duration_since(ts.callback)
+                    .min(Duration::from_millis(500));
+                output.fill(data, Instant::now() + latency);
+            },
             |err| eprintln!("audio stream error: {err}"),
             None,
         )
@@ -443,7 +517,7 @@ fn pipeline(
     shared: Arc<Shared>,
     device_rate: u32,
     channels: usize,
-) -> (Feeder, Output, Consumer<f64>) {
+) -> (Feeder, Output, Taps) {
     let channels = channels.max(1);
     let target = ((device_rate as f64 * READ_AHEAD_SECS) as usize / BLOCK).max(4);
     // Twice the read-ahead: after a seek or edit, fresh audio can queue up
@@ -453,6 +527,8 @@ fn pipeline(
     let (mark_tx, mark_rx) = RingBuffer::new(capacity);
     // A minute of segments: plenty even if the UI stalls.
     let (loud_tx, loud_rx) = RingBuffer::new(600);
+    // The UI takes the newest each frame; a few hundred cover a long stall.
+    let (clock_tx, clock_rx) = RingBuffer::new(256);
     let feeder = Feeder {
         rx,
         shared: shared.clone(),
@@ -476,10 +552,16 @@ fn pipeline(
         current: None,
         played: 0,
         skip: 0,
+        rate: device_rate as f64,
         loudness: SegmentFilter::new(device_rate, channels),
         loudness_tx: loud_tx,
+        clock_tx,
     };
-    (feeder, output, loud_rx)
+    let taps = Taps {
+        loudness: loud_rx,
+        clock: clock_rx,
+    };
+    (feeder, output, taps)
 }
 
 // ---------------------------------------------------------------------------
@@ -924,13 +1006,20 @@ struct Output {
     played: usize,
     /// Device frames to skip silently (catching up after an edit).
     skip: usize,
+    /// Device frames per second.
+    rate: f64,
     loudness: SegmentFilter,
     loudness_tx: Producer<f64>,
+    clock_tx: Producer<AudioClock>,
 }
 
 impl Output {
-    fn fill<T: SizedSample + FromSample<f32>>(&mut self, out: &mut [T]) {
+    /// Fill `out`, whose first frame will be heard at `heard_at`.
+    fn fill<T: SizedSample + FromSample<f32>>(&mut self, out: &mut [T], heard_at: Instant) {
         let ch = self.channels;
+        // Last audio played: (output frame index, project position, generation,
+        // step).
+        let mut clock = None;
         let frames = out.len() / ch;
         let gen = self.shared.generation.load(Ordering::Acquire);
         let playing = self.shared.playing.load(Ordering::Relaxed);
@@ -1014,8 +1103,11 @@ impl Output {
                 // What is heard, even old audio still playing out after an edit (the
                 // edited audio then resumes from exactly here).
                 let within = self.played.min(m.frames as usize) as f64;
-                let pos = (m.pos + within * m.step).max(0.0) as Frame;
-                self.shared.position.store(pos, Ordering::Relaxed);
+                let pos_f = (m.pos + within * m.step).max(0.0);
+                self.shared
+                    .position
+                    .store(pos_f as Frame, Ordering::Relaxed);
+                clock = Some((i, pos_f, m.gen, m.step));
                 if m.gen == gen && m.last && self.played >= m.frames as usize {
                     self.shared.playing.store(false, Ordering::Relaxed);
                 }
@@ -1027,6 +1119,16 @@ impl Output {
         }
         for slot in &mut out[i * ch..] {
             *slot = T::from_sample(0.0f32);
+        }
+        // Output frame `k` is heard `k / rate` after the first.
+        if let Some((k, pos, gen, step)) = clock {
+            let at = heard_at + Duration::from_secs_f64(k as f64 / self.rate);
+            let _ = self.clock_tx.push(AudioClock {
+                gen,
+                pos,
+                at,
+                vel: step * self.rate,
+            });
         }
         for (meter, p) in self.shared.meters.iter().zip(peaks) {
             let prev = f32::from_bits(meter.load(Ordering::Relaxed));
@@ -1141,19 +1243,19 @@ mod tests {
         shared: Arc<Shared>,
         feeder: Feeder,
         output: Output,
-        loudness: Consumer<f64>,
+        taps: Taps,
     }
 
     fn rig(device_rate: u32) -> Rig {
         let (tx, rx) = channel();
         let shared = Arc::new(Shared::default());
-        let (feeder, output, loudness) = pipeline(rx, shared.clone(), device_rate, 1);
+        let (feeder, output, taps) = pipeline(rx, shared.clone(), device_rate, 1);
         Rig {
             tx,
             shared,
             feeder,
             output,
-            loudness,
+            taps,
         }
     }
 
@@ -1179,7 +1281,7 @@ mod tests {
         }
         fn pull(&mut self, n: usize) -> Vec<f32> {
             let mut out = vec![-1.0f32; n];
-            self.output.fill(&mut out);
+            self.output.fill(&mut out, Instant::now());
             out
         }
     }
@@ -1215,7 +1317,7 @@ mod tests {
         // (The test ramp is nearly DC, which K-weighting removes, so only
         // the segment timing is checked here; the levels are tested in core.)
         let mut segments = Vec::new();
-        while let Ok(z) = r.loudness.pop() {
+        while let Ok(z) = r.taps.loudness.pop() {
             segments.push(z);
         }
         assert_eq!(segments.len(), 5);
@@ -1225,7 +1327,22 @@ mod tests {
         r.shared.playing.store(false, Ordering::Relaxed);
         r.tx.send(Cmd::Stop).unwrap();
         r.pull(4000);
-        assert!(r.loudness.pop().is_err());
+        assert!(r.taps.loudness.pop().is_err());
+    }
+
+    #[test]
+    fn clock_says_when_each_frame_is_heard() {
+        let mut r = rig(1000);
+        r.play(0, 2000);
+        let mut out = vec![0f32; 300];
+        let t = Instant::now();
+        r.output.fill(&mut out, t);
+        let c = r.taps.clock.pop().unwrap();
+        // Frame 300 is the next one out, heard 0.3 s after the first.
+        assert_eq!(c.pos, 300.0);
+        assert_eq!(c.at, t + Duration::from_millis(300));
+        assert_eq!(c.vel, 1000.0);
+        assert_eq!(c.at(t + Duration::from_millis(400)), 400.0);
     }
 
     #[test]
