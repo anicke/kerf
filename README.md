@@ -122,7 +122,9 @@ done, what's next, and known limitations.
   Space behaviour, preview length and recovery interval. Stored in the platform config folder
   (`KERF_CONFIG_DIR` overrides it).
 - **Projects** (`.kerf`) are JSON plus references to your audio files. Rendered material is
-  saved beside the project as 32-bit float WAV.
+  saved beside the project as 32-bit float WAV. A project also remembers how it was shown when
+  saved (zoom, scroll position, cursor, track heights, vertical zoom and dB view) and opens that
+  way again; the panels and follow mode are preferences, the same for every project.
 
 ## Installing
 

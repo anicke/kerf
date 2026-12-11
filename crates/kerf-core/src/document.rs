@@ -1,9 +1,51 @@
 //! A project plus its undo/redo history and save state.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::Result;
-use crate::project::Project;
+use crate::project::{Project, TrackId};
+use crate::Frame;
+
+/// How the project was last shown in the editor, saved with it so it opens
+/// the same way. It is not part of the project: changing it is not an edit,
+/// and tools that don't show the project keep it as it is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewState {
+    /// Horizontal zoom: frames per point.
+    pub zoom: f64,
+    /// Frame at the left edge of the timeline.
+    pub scroll: f64,
+    /// Vertical scroll of the tracks (points).
+    pub vscroll: f32,
+    pub cursor: Frame,
+    /// Height of tracks without a height of their own (points).
+    pub track_height: f32,
+    /// Tracks resized individually.
+    pub track_heights: BTreeMap<TrackId, f32>,
+    /// Waveform amplitude zoom.
+    pub vertical_zoom: f32,
+    /// Waveforms on a dB scale.
+    pub db_scale: bool,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self {
+            zoom: 0.0,
+            scroll: 0.0,
+            vscroll: 0.0,
+            cursor: 0,
+            track_height: 0.0,
+            track_heights: BTreeMap::new(),
+            vertical_zoom: 1.0,
+            db_scale: false,
+        }
+    }
+}
 
 /// Default number of undo steps kept. Snapshots share audio, so each step
 /// costs only the size of the clip/track metadata.
@@ -44,6 +86,8 @@ pub struct Document {
     undo_limit: usize,
     /// Project file this document was loaded from / saved to.
     pub path: Option<PathBuf>,
+    /// How the editor last showed it (saved with it).
+    pub view: Option<ViewState>,
 }
 
 impl Default for Document {
@@ -63,6 +107,7 @@ impl Document {
             redo: Vec::new(),
             undo_limit: DEFAULT_UNDO_LIMIT,
             path: None,
+            view: None,
         }
     }
 

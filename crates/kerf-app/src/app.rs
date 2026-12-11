@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui::{self, Key};
+use kerf_core::document::ViewState;
 use kerf_core::edit::{self, Clipboard, NormalizeMode, NormalizeSettings, PasteMode};
 use kerf_core::io::{ExportSettings, SampleFormat};
 use kerf_core::render::{self, RenderOptions};
@@ -101,6 +102,48 @@ impl View {
         self.track_heights.clear();
         self.track_height = DEFAULT_TRACK_H;
     }
+
+    /// What is saved with the project, with the cursor at `cursor`.
+    pub fn saved(&self, cursor: Frame) -> ViewState {
+        ViewState {
+            zoom: self.spp,
+            scroll: self.scroll,
+            vscroll: self.vscroll,
+            cursor,
+            track_height: self.track_height,
+            track_heights: self.track_heights.iter().map(|(&k, &v)| (k, v)).collect(),
+            vertical_zoom: self.vzoom,
+            db_scale: self.db_scale,
+        }
+    }
+
+    /// Show the project as it was saved; returns where the cursor was. Values
+    /// out of range (a hand-edited file) are brought into it.
+    pub fn restore(&mut self, v: &ViewState) -> Frame {
+        if v.zoom.is_finite() && v.zoom > 0.0 {
+            self.spp = v.zoom;
+        }
+        if v.scroll.is_finite() {
+            self.scroll = v.scroll.max(0.0);
+        }
+        if v.vscroll.is_finite() {
+            self.vscroll = v.vscroll.max(0.0);
+        }
+        let height = |h: f32| h.is_finite().then(|| h.clamp(MIN_TRACK_H, MAX_TRACK_H));
+        self.track_height = height(v.track_height).unwrap_or(DEFAULT_TRACK_H);
+        self.track_heights = v
+            .track_heights
+            .iter()
+            .filter_map(|(&id, &h)| Some((id, height(h)?)))
+            .collect();
+        if v.vertical_zoom.is_finite() {
+            self.vzoom = v.vertical_zoom.clamp(1.0, 256.0);
+        }
+        self.db_scale = v.db_scale;
+        // (Zoom and scroll are brought within the material each frame, once
+        // its length is known.)
+        v.cursor
+    }
 }
 
 impl Default for View {
@@ -180,6 +223,40 @@ mod view_tests {
             content: 60.0 * 48_000.0,
             ..View::default()
         }
+    }
+
+    #[test]
+    fn the_view_comes_back_as_saved() {
+        use kerf_core::TrackId;
+        let mut v = view();
+        v.spp = 37.5;
+        v.scroll = 96_000.0;
+        v.vscroll = 20.0;
+        v.track_height = 80.0;
+        v.set_height(TrackId(3), 400.0);
+        v.vzoom = 8.0;
+        v.db_scale = true;
+        let saved = v.saved(1234);
+
+        let mut w = view();
+        assert_eq!(w.restore(&saved), 1234);
+        assert_eq!(w.saved(1234), saved);
+
+        // A hand-edited file: values out of range are brought into it.
+        let odd = kerf_core::document::ViewState {
+            zoom: -1.0,
+            scroll: f64::NAN,
+            track_height: 5000.0,
+            track_heights: [(TrackId(1), 1.0)].into(),
+            vertical_zoom: 0.0,
+            ..saved
+        };
+        let mut w = view();
+        w.restore(&odd);
+        assert_eq!((w.spp, w.scroll), (View::default().spp, 0.0));
+        assert_eq!(w.track_height, super::MAX_TRACK_H);
+        assert_eq!(w.height_of(TrackId(1)), super::MIN_TRACK_H);
+        assert_eq!(w.vzoom, 1.0);
     }
 
     #[test]
@@ -1562,6 +1639,7 @@ impl KerfApp {
                 }
             }
         };
+        self.doc.view = Some(self.view.saved(self.cursor));
         match session::save_document(&self.doc, &path) {
             Ok(()) => {
                 self.remember_recent(&path);
@@ -1812,8 +1890,22 @@ impl KerfApp {
                     self.doc = doc;
                     self.doc.path = Some(path.clone());
                     self.sel = Selection::default();
-                    self.cursor = 0;
-                    self.perform(ctx, Action::ZoomFit);
+                    // As it was last saved, or else all of it.
+                    match self.doc.view.clone() {
+                        Some(v) => {
+                            self.view = View {
+                                lane_width: self.view.lane_width,
+                                lane_height: self.view.lane_height,
+                                ..View::default()
+                            };
+                            let cursor = self.view.restore(&v);
+                            self.cursor = cursor.min(self.project().length());
+                        }
+                        None => {
+                            self.cursor = 0;
+                            self.perform(ctx, Action::ZoomFit);
+                        }
+                    }
                     self.info(format!("Opened {}", path.display()));
                 }
                 Err(e) => self.error(format!("Could not open {}: {e}", path.display())),

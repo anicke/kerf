@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{AudioCache, Progress};
-use crate::document::{Document, HistorySnapshots};
+use crate::document::{Document, HistorySnapshots, ViewState};
 use crate::error::{Error, Result};
 use crate::io::{self, ExportSettings, SampleFormat};
 use crate::peaks::PeakCache;
@@ -99,6 +99,9 @@ struct ProjectFile {
     /// versions ignore it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history: Option<HistoryFile>,
+    /// How the editor last showed the project. Older Kerf versions ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view: Option<ViewState>,
 }
 
 /// One state of the project: everything but the audio.
@@ -217,20 +220,20 @@ fn media_dir(project_path: &Path) -> PathBuf {
 /// Save the project without its undo history. Sources referenced by clips
 /// that have no file yet are written to the media folder first.
 pub fn save(project: &Project, path: &Path) -> Result<()> {
-    save_impl(project, None, path, false)
+    save_impl(project, None, None, path, false)
 }
 
 /// Save the document: the project plus its most recent undo history (up to
 /// [`SAVED_UNDO_LIMIT`] steps, and anything that can be redone), so that
-/// reopening it can still undo. Audio only used by the history is saved
-/// like the project's own.
+/// reopening it can still undo, and its view. Audio only used by the history
+/// is saved like the project's own.
 pub fn save_document(doc: &Document, path: &Path) -> Result<()> {
     let mut h = doc.snapshots();
     let skip = h.undo.len().saturating_sub(SAVED_UNDO_LIMIT);
     h.undo.drain(..skip);
     h.redo
         .drain(..h.redo.len().saturating_sub(SAVED_UNDO_LIMIT));
-    save_impl(doc.project(), Some(&h), path, false)
+    save_impl(doc.project(), Some(&h), doc.view.as_ref(), path, false)
 }
 
 /// Write a crash-recovery snapshot. Unlike [`save`] it never changes the
@@ -238,12 +241,13 @@ pub fn save_document(doc: &Document, path: &Path) -> Result<()> {
 /// is only written out (to the snapshot's own media folder) when there is no
 /// cache. A later real save still puts rendered audio in the project's Media.
 pub fn save_recovery(project: &Project, path: &Path) -> Result<()> {
-    save_impl(project, None, path, true)
+    save_impl(project, None, None, path, true)
 }
 
 fn save_impl(
     project: &Project,
     history: Option<&HistorySnapshots>,
+    view: Option<&ViewState>,
     path: &Path,
     recovery: bool,
 ) -> Result<()> {
@@ -333,6 +337,7 @@ fn save_impl(
                 undo: h.undo.iter().map(entry).collect(),
                 redo: h.redo.iter().map(entry).collect(),
             }),
+        view: view.cloned(),
     };
     let json =
         serde_json::to_string_pretty(&file).map_err(|e| Error::ProjectFormat(e.to_string()))?;
@@ -349,7 +354,8 @@ pub fn load(path: &Path, cache: Option<Arc<AudioCache>>) -> Result<Project> {
     load_impl(path, cache, false).map(|d| d.project().clone())
 }
 
-/// Load a project with the undo history saved in it (see [`save_document`]).
+/// Load a project with the undo history and view saved in it (see
+/// [`save_document`]).
 /// If audio that only the history uses can't be found, the project still
 /// opens, without its history.
 pub fn load_document(path: &Path, cache: Option<Arc<AudioCache>>) -> Result<Document> {
@@ -370,6 +376,7 @@ fn load_impl(path: &Path, cache: Option<Arc<AudioCache>>, with_history: bool) ->
         )));
     }
     let history = file.history.filter(|_| with_history);
+    let view = file.view;
     let current: std::collections::BTreeSet<SourceId> = file.state.used_sources().collect();
     let base = path.parent().unwrap_or(Path::new("."));
     let resolve = |e: &SourceEntry| {
@@ -438,19 +445,17 @@ fn load_impl(path: &Path, cache: Option<Arc<AudioCache>>, with_history: bool) ->
         sources.retain(|id, _| current.contains(id));
     }
     let project = file.state.into_project(&sources, cache.clone())?;
-    let Some(h) = history else {
-        return Ok(Document::new(project));
-    };
     let states = |v: Vec<HistoryEntry>| {
         v.into_iter()
             .map(|e| Ok((e.label, e.state.into_project(&sources, cache.clone())?)))
             .collect::<Result<Vec<_>>>()
     };
-    Ok(Document::with_history(
-        project,
-        states(h.undo)?,
-        states(h.redo)?,
-    ))
+    let mut doc = match history {
+        Some(h) => Document::with_history(project, states(h.undo)?, states(h.redo)?),
+        None => Document::new(project),
+    };
+    doc.view = view;
+    Ok(doc)
 }
 
 #[cfg(test)]
@@ -653,6 +658,49 @@ mod tests {
         save(&p, &path).unwrap();
         assert!(!fs::read_to_string(&path).unwrap().contains("\"history\""));
         assert_eq!(load_document(&path, None).unwrap().history().count(), 0);
+    }
+
+    #[test]
+    fn view_survives_save_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = wav(dir.path(), "a.wav", 1);
+        let mut doc = Document::new(Project::new(48_000, 1));
+        let t = doc.apply("Import", |p| import_file(p, &a, 0)).unwrap();
+        let path = dir.path().join("p.kerf");
+        // No view yet: none saved.
+        save_document(&doc, &path).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("\"view\""));
+        assert_eq!(load_document(&path, None).unwrap().view, None);
+
+        let view = ViewState {
+            zoom: 37.5,
+            scroll: 1200.0,
+            vscroll: 14.0,
+            cursor: 480,
+            track_height: 90.0,
+            track_heights: [(t, 300.0)].into(),
+            vertical_zoom: 4.0,
+            db_scale: true,
+        };
+        doc.view = Some(view.clone());
+        save_document(&doc, &path).unwrap();
+        let d = load_document(&path, None).unwrap();
+        assert_eq!(d.view, Some(view.clone()));
+        assert!(!d.is_dirty());
+
+        // Only the fields this version knows, the rest as before.
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"db_scale\": true", "\"future_thing\": 1");
+        fs::write(&path, text).unwrap();
+        let d = load_document(&path, None).unwrap();
+        assert_eq!(
+            d.view,
+            Some(ViewState {
+                db_scale: false,
+                ..view
+            })
+        );
     }
 
     #[test]
