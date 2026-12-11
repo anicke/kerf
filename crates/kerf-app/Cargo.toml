@@ -14,7 +14,7 @@ path = "src/main.rs"
 [dependencies]
 kerf-core = { path = "../kerf-core" }
 kerf-mcp = { path = "../kerf-mcp" }
-eframe = "0.37"
+eframe = "0.38"
 cpal = "0.18"
 rfd = "0.18"
 rtrb = "0.4"
