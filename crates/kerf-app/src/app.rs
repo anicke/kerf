@@ -3542,9 +3542,9 @@ impl KerfApp {
             let (path, done) = (hook.path.clone(), hook.done.clone());
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
                 egui::ScreenshotCallback::new(move |img| {
-                    let [w, h] = img.size;
+                    let [w, h] = img.resolution();
                     let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
-                    for px in &img.pixels {
+                    for px in img.pixels() {
                         out.extend_from_slice(&[px.r(), px.g(), px.b()]);
                     }
                     if let Err(e) = std::fs::write(&path, out) {
