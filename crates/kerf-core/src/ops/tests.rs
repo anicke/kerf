@@ -895,6 +895,35 @@ fn set_markers_in_one_step() {
 }
 
 #[test]
+fn a_session_around_an_editors_document_checks_the_editors_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = tone(dir.path(), "take.wav", 2.0);
+    let kerf = dir.path().join("take.kerf");
+    let mut a = Session::new(None);
+    ok(&mut a, json!({"op": "open", "path": wav}));
+    ok(&mut a, json!({"op": "save", "path": kerf}));
+    // The editor opened the project: its document and fingerprint.
+    let stamp = crate::session::file_stamp(&kerf);
+    let mut doc = crate::session::load_document(&kerf, None).unwrap();
+    doc.path = Some(kerf.clone());
+
+    // Something else saves it meanwhile.
+    ok(
+        &mut a,
+        json!({"op": "add_marker", "at": 1, "name": "Elsewhere"}),
+    );
+    ok(&mut a, json!({"op": "save"}));
+
+    // A save through the editor is refused, as the editor's own would be...
+    let mut s = Session::from_document(doc, None);
+    s.set_file_stamp(stamp);
+    assert_eq!(err_code(&mut s, json!({"op": "save"})), "modified");
+    // ...and once forced, hands back the fingerprint of what it wrote.
+    ok(&mut s, json!({"op": "save", "force": true}));
+    assert_eq!(s.file_stamp(), crate::session::file_stamp(&kerf));
+}
+
+#[test]
 fn history_and_disk_changes_across_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let wav = tone(dir.path(), "take.wav", 10.0);

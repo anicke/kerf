@@ -184,7 +184,12 @@ impl KerfApp {
                 }
                 EditorRequest::Direct { request, reply } => {
                     let before = self.doc.revision();
-                    let r = run_direct(&mut self.doc, self.cache.clone(), request);
+                    let r = run_direct(
+                        &mut self.doc,
+                        &mut self.file_stamp,
+                        self.cache.clone(),
+                        request,
+                    );
                     self.validate_selection();
                     if let Ok(resp) = &r {
                         let saved = resp.summary.starts_with("Saved");

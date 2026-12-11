@@ -217,6 +217,17 @@ fn media_dir(project_path: &Path) -> PathBuf {
     project_path.with_file_name(format!("{stem} Media"))
 }
 
+/// A hash of a file's contents, to tell whether a project changed on disk
+/// since it was opened (project files are small; modification times are too
+/// coarse on some file systems to tell two quick saves apart).
+pub fn file_stamp(path: &Path) -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+    let bytes = fs::read(path).ok()?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    Some(h.finish())
+}
+
 /// Save the project without its undo history. Sources referenced by clips
 /// that have no file yet are written to the media folder first.
 pub fn save(project: &Project, path: &Path) -> Result<()> {

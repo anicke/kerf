@@ -83,14 +83,20 @@ pub enum EditorRequest {
 
 /// Run a request on the editor's document in place (for
 /// [`EditorRequest::Direct`]). Edits made this way are labelled too.
+/// `file_stamp` is the editor's fingerprint of the project file (see
+/// [`Session::file_stamp`]), so a save checks the file as the editor would,
+/// and is updated by an open or save.
 pub fn run_direct(
     doc: &mut Document,
+    file_stamp: &mut Option<u64>,
     cache: Option<Arc<AudioCache>>,
     request: Request,
 ) -> Result<Response, OpError> {
     let mut s = Session::from_document(std::mem::take(doc), cache);
     s.set_label_prefix(LABEL_PREFIX);
+    s.set_file_stamp(*file_stamp);
     let r = s.execute(request);
+    *file_stamp = s.file_stamp();
     *doc = s.into_document();
     r
 }
@@ -239,7 +245,7 @@ mod tests {
                         let _ = reply.send(r);
                     }
                     EditorRequest::Direct { request, reply } => {
-                        let _ = reply.send(run_direct(&mut doc, None, request));
+                        let _ = reply.send(run_direct(&mut doc, &mut None, None, request));
                     }
                     EditorRequest::Document(r) => {
                         let _ = r.send(doc.clone());

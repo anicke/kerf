@@ -33,7 +33,7 @@ use crate::encode::Container;
 use crate::io::{ExportSettings, SampleFormat};
 use crate::project::{MarkerId, Project, TrackId};
 use crate::render::{self, Progress, Region, RenderOptions};
-use crate::session;
+use crate::session::{self, file_stamp};
 use crate::util::gain_to_db;
 use crate::Frame;
 
@@ -127,19 +127,7 @@ pub struct Session {
     label_prefix: String,
     /// The project file as it was when opened or last saved, to notice
     /// changes made by something else meanwhile.
-    file_stamp: Option<FileStamp>,
-}
-
-/// A hash of a file's contents (project files are small). Modification times
-/// are too coarse on some file systems to tell two quick saves apart.
-type FileStamp = u64;
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    use std::hash::{Hash, Hasher};
-    let bytes = std::fs::read(path).ok()?;
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    bytes.hash(&mut h);
-    Some(h.finish())
+    file_stamp: Option<u64>,
 }
 
 impl Session {
@@ -173,6 +161,18 @@ impl Session {
 
     pub fn into_document(self) -> Document {
         self.doc
+    }
+
+    /// The fingerprint of the project file as opened or last saved (see
+    /// [`session::file_stamp`]): `save` refuses to replace the file if it
+    /// no longer matches. For a session around an editor's document, the
+    /// editor's own.
+    pub fn file_stamp(&self) -> Option<u64> {
+        self.file_stamp
+    }
+
+    pub fn set_file_stamp(&mut self, stamp: Option<u64>) {
+        self.file_stamp = stamp;
     }
 
     /// Prefix every undo step this session makes, e.g. "AI: Split at 1:00".

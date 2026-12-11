@@ -305,15 +305,15 @@ context cost and alongside other tools.
   file always matches what was done).
 - ~~Refuse to overwrite a project changed since it was opened~~ (done: `save` fails with
   `modified` unless `force`; compared by content, since file times are coarse on some file
-  systems. The app doesn't check yet).
+  systems. The app checks too: saving over a project changed on disk asks whether to replace it
+  or open it again, and an assistant saving through the app is held to the same check).
 - ~~`kerf-cli ops [NAME]`~~ (done: operations and parameters generated from the same schema as
   the MCP tools, which now share that code).
 - ~~A skill~~ (done: `skills/kerf/SKILL.md`, the step-by-step workflow and the live-album steps,
   built into `kerf-cli`: `kerf-cli skill install` writes it for Claude Code with the command
   that runs `kerf-cli` on that computer (on the PATH, through the AppImage, or by full path in
   Kerf.app or the Windows install folder), so every package carries it).
-- Still open: markers addressed by name or number instead of id; the app's own check for a
-  project changed on disk.
+- Still open: markers addressed by name or number instead of id.
 
 Size: spectrogram about 1 day; speech detection 2–3 days; transcription and lyric matching 3–5
 days, pending open decision 5.

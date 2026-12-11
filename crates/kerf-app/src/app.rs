@@ -349,6 +349,9 @@ pub enum Dialog {
     Shortcuts(crate::shortcuts_ui::Editor),
     /// Export `kind` to the target, which would replace these files.
     ConfirmOverwrite(ExportKind, PathBuf, Vec<PathBuf>),
+    /// Saving would replace the project file, which changed on disk since it
+    /// was opened; then carry on with the pending command, if any.
+    ChangedOnDisk(PathBuf, Option<Pending>),
     About,
 }
 
@@ -478,6 +481,9 @@ pub enum Action {
 pub struct KerfApp {
     pub doc: Document,
     pub view: View,
+    /// Fingerprint of the project file as last opened or saved, to notice
+    /// when something else (`kerf-cli`, an assistant) changed it.
+    pub file_stamp: Option<u64>,
     /// The playhead the timeline draws (see `follow`).
     pub playhead: crate::follow::Playhead,
     /// Waveform tiles for scrolling by fractions of a pixel (see `wave_tiles`).
@@ -539,6 +545,7 @@ impl KerfApp {
                 ..Project::default()
             }),
             view: View::default(),
+            file_stamp: None,
             playhead: Default::default(),
             wave_tiles: Default::default(),
             sel: Selection::default(),
@@ -1501,6 +1508,7 @@ impl KerfApp {
                     cache: self.cache.clone(),
                     ..Project::default()
                 });
+                self.file_stamp = None;
                 self.sel = Selection::default();
                 self.cursor = 0;
                 self.view = View {
@@ -1602,7 +1610,11 @@ impl KerfApp {
         self.last_dir = path.parent().map(Path::to_path_buf);
         let cache = self.cache.clone();
         self.job = Some(Job::spawn(ctx, "Opening project…", move |_| {
-            let r = session::load_document(&path, cache).map_err(|e| e.to_string());
+            // Before reading it, so a change made meanwhile is noticed.
+            let stamp = session::file_stamp(&path);
+            let r = session::load_document(&path, cache)
+                .map(|d| (d, stamp))
+                .map_err(|e| e.to_string());
             JobDone::Loaded(path, r)
         }));
     }
@@ -1619,6 +1631,13 @@ impl KerfApp {
 
     /// Returns `true` if saved.
     fn save(&mut self, save_as: bool) -> bool {
+        self.save_then(save_as, None, false)
+    }
+
+    /// Save, then carry on with `then`. If the project file changed on disk
+    /// since it was opened, ask first (unless `replace`), and carry on from
+    /// there. Returns `true` if saved.
+    fn save_then(&mut self, save_as: bool, then: Option<Pending>, replace: bool) -> bool {
         let path = match (&self.doc.path, save_as) {
             (Some(p), false) => p.clone(),
             _ => {
@@ -1639,9 +1658,19 @@ impl KerfApp {
                 }
             }
         };
+        let own = self.doc.path.as_deref() == Some(path.as_path());
+        if own
+            && !replace
+            && self.file_stamp.is_some()
+            && session::file_stamp(&path) != self.file_stamp
+        {
+            self.dialog = Some(Dialog::ChangedOnDisk(path, then));
+            return false;
+        }
         self.doc.view = Some(self.view.saved(self.cursor));
         match session::save_document(&self.doc, &path) {
             Ok(()) => {
+                self.file_stamp = session::file_stamp(&path);
                 self.remember_recent(&path);
                 self.doc.path = Some(path.clone());
                 self.doc.mark_saved();
@@ -1874,6 +1903,8 @@ impl KerfApp {
                     self.player.stop();
                     self.doc = Document::new(project);
                     self.doc.path = orphan.original.clone();
+                    // Recovered work is meant to replace the file it came from.
+                    self.file_stamp = None;
                     self.doc.mark_unsaved();
                     self.sel = Selection::default();
                     self.cursor = 0;
@@ -1884,10 +1915,11 @@ impl KerfApp {
                 Err(e) => self.error(format!("Could not recover: {e}")),
             },
             JobDone::Loaded(path, r) => match r {
-                Ok(doc) => {
+                Ok((doc, stamp)) => {
                     self.remember_recent(&path);
                     self.player.stop();
                     self.doc = doc;
+                    self.file_stamp = stamp;
                     self.doc.path = Some(path.clone());
                     self.sel = Selection::default();
                     // As it was last saved, or else all of it.
@@ -2782,6 +2814,7 @@ impl KerfApp {
             Dialog::About => "About Kerf",
             Dialog::Shortcuts(_) => "Keyboard Shortcuts",
             Dialog::ConfirmOverwrite(..) => "Replace Files?",
+            Dialog::ChangedOnDisk(..) => "Project Changed on Disk",
         };
         let scope = match self.sel.range.filter(|(a, b)| b > a) {
             Some(_) => format!("selection on {} track(s)", self.target_tracks().len()),
@@ -3010,7 +3043,7 @@ impl KerfApp {
                         let then = then.clone();
                         if ui.button("Save").clicked() {
                             run = Some(Box::new(move |app, ctx| {
-                                if app.save(false) {
+                                if app.save_then(false, Some(then.clone()), false) {
                                     app.do_pending(ctx, then);
                                 }
                             }));
@@ -3019,6 +3052,38 @@ impl KerfApp {
                             run = Some(Box::new(move |app, ctx| {
                                 app.doc.mark_saved();
                                 app.do_pending(ctx, then);
+                            }));
+                            close = true;
+                        } else if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                }
+                Dialog::ChangedOnDisk(path, then) => {
+                    ui.label(format!(
+                        "{} has changed on disk since you opened it, perhaps saved by \
+                         kerf-cli or an assistant.",
+                        path.display()
+                    ));
+                    ui.label(
+                        "Replace it with this project, or open it again to see those \
+                         changes (your unsaved changes here are lost).",
+                    );
+                    ui.horizontal(|ui| {
+                        let (path, then) = (path.clone(), then.clone());
+                        if ui.button("Replace").clicked() {
+                            run = Some(Box::new(move |app, ctx| {
+                                if app.save_then(false, then.clone(), true) {
+                                    if let Some(then) = then {
+                                        app.do_pending(ctx, then);
+                                    }
+                                }
+                            }));
+                            close = true;
+                        } else if ui.button("Open Again").clicked() {
+                            run = Some(Box::new(move |app, ctx| {
+                                app.doc.mark_saved();
+                                app.load_project(ctx, path);
                             }));
                             close = true;
                         } else if ui.button("Cancel").clicked() {
@@ -3602,6 +3667,15 @@ impl KerfApp {
                 Ok("db") => {
                     self.view.db_scale = true;
                     None
+                }
+                // Change the open project's file the way another tool would
+                // (kerf-cli, an assistant), then save.
+                Ok("changed") => {
+                    if let Some(path) = &self.doc.path {
+                        let text = std::fs::read_to_string(path).unwrap_or_default();
+                        let _ = std::fs::write(path, text + "\n");
+                    }
+                    Some(Action::Save)
                 }
                 Ok("loop") => {
                     self.loop_playback = true;

@@ -21,7 +21,9 @@ pub struct Prepared {
 
 pub enum JobDone {
     Imported(Vec<Result<Prepared, String>>),
-    Loaded(PathBuf, Result<Document, String>),
+    /// A project opened, with the fingerprint of its file (see
+    /// `session::file_stamp`).
+    Loaded(PathBuf, Result<(Document, Option<u64>), String>),
     Exported(Result<Vec<PathBuf>, String>),
     Recovered(crate::recovery::Orphan, Result<Project, String>),
     /// Album levels, with the audio state they were measured from.
