@@ -313,7 +313,9 @@ context cost and alongside other tools.
   built into `kerf-cli`: `kerf-cli skill install` writes it for Claude Code with the command
   that runs `kerf-cli` on that computer (on the PATH, through the AppImage, or by full path in
   Kerf.app or the Windows install folder), so every package carries it).
-- Still open: markers addressed by name or number instead of id.
+- ~~Markers addressed by name or number~~ (done: `update_marker` and `remove_marker` take
+  `number` (1 for the first in time) or `marker_name` as well as `id`; a name shared by two
+  markers is refused rather than guessed).
 
 Size: spectrogram about 1 day; speech detection 2–3 days; transcription and lyric matching 3–5
 days, pending open decision 5.

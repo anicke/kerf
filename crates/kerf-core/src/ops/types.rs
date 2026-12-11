@@ -570,8 +570,17 @@ pub enum Request {
         name: String,
     },
     /// Change any of a marker's fields. Empty `artist`/`isrc` clear them.
+    /// The marker is given by one of `id`, `number` or `marker_name`.
     UpdateMarker {
-        id: u64,
+        /// The marker's id (from `info`).
+        #[serde(default)]
+        id: Option<u64>,
+        /// Its number in time order: 1 for the first marker.
+        #[serde(default)]
+        number: Option<usize>,
+        /// Its current name (exactly; it must be the only one so named).
+        #[serde(default)]
+        marker_name: Option<String>,
         #[serde(default)]
         at: Option<Time>,
         #[serde(default)]
@@ -581,8 +590,17 @@ pub enum Request {
         #[serde(default)]
         isrc: Option<String>,
     },
+    /// Remove a marker, given by one of `id`, `number` or `marker_name`.
     RemoveMarker {
-        id: u64,
+        /// The marker's id (from `info`).
+        #[serde(default)]
+        id: Option<u64>,
+        /// Its number in time order: 1 for the first marker.
+        #[serde(default)]
+        number: Option<usize>,
+        /// Its name (exactly; it must be the only one so named).
+        #[serde(default)]
+        marker_name: Option<String>,
     },
     /// Place several markers in one undoable step, e.g. every song start at
     /// once: `[{"at": "3:57.1", "name": "Head Games"}, ...]`. With `replace`

@@ -578,14 +578,17 @@ impl Session {
             }
             R::UpdateMarker {
                 id,
+                number,
+                marker_name,
                 at,
                 name,
                 artist,
                 isrc,
             } => {
                 let at = self.opt_time(at.as_ref())?;
-                let mid = MarkerId(id);
-                self.edit(format!("Update marker {id}"), |p| {
+                let mid = self.marker(id, number, marker_name.as_deref())?;
+                let label = format!("Update marker \"{}\"", self.marker_label(mid));
+                self.edit(label, |p| {
                     if let Some(at) = at {
                         edit::move_marker(p, mid, at)?;
                     }
@@ -602,9 +605,15 @@ impl Session {
                     Ok(())
                 })
             }
-            R::RemoveMarker { id } => self.edit(format!("Remove marker {id}"), |p| {
-                edit::remove_marker(p, MarkerId(id))
-            }),
+            R::RemoveMarker {
+                id,
+                number,
+                marker_name,
+            } => {
+                let mid = self.marker(id, number, marker_name.as_deref())?;
+                let label = format!("Remove marker \"{}\"", self.marker_label(mid));
+                self.edit(label, |p| edit::remove_marker(p, mid))
+            }
             R::SetMarkers { markers, replace } => {
                 let at = markers
                     .iter()
@@ -723,6 +732,57 @@ impl Session {
 
     fn opt_time(&self, t: Option<&Time>) -> OpResult<Option<Frame>> {
         t.map(|t| self.time(t)).transpose()
+    }
+
+    /// The marker given by exactly one of its id, its number in time order
+    /// (from 1) or its name.
+    fn marker(
+        &self,
+        id: Option<u64>,
+        number: Option<usize>,
+        name: Option<&str>,
+    ) -> OpResult<MarkerId> {
+        let markers = &self.project().markers;
+        let not_found = |what: String| OpError::new(ErrorCode::NotFound, what);
+        match (id, number, name) {
+            (Some(id), None, None) => markers
+                .iter()
+                .find(|m| m.id.0 == id)
+                .map(|m| m.id)
+                .ok_or_else(|| not_found(format!("no marker with id {id}"))),
+            (None, Some(n), None) => n
+                .checked_sub(1)
+                .and_then(|i| markers.get(i))
+                .map(|m| m.id)
+                .ok_or_else(|| {
+                    not_found(format!(
+                        "no marker {n}: there are {} (numbered from 1)",
+                        markers.len()
+                    ))
+                }),
+            (None, None, Some(name)) => {
+                let mut found = markers.iter().filter(|m| m.name == name);
+                match (found.next(), found.next()) {
+                    (Some(m), None) => Ok(m.id),
+                    (None, _) => Err(not_found(format!("no marker named \"{name}\""))),
+                    (Some(_), Some(_)) => Err(OpError::arg(format!(
+                        "more than one marker is named \"{name}\": give its id or number"
+                    ))),
+                }
+            }
+            _ => Err(OpError::arg(
+                "give the marker by one of id, number or marker_name",
+            )),
+        }
+    }
+
+    /// How a marker is named in undo steps: its name, or else its time.
+    fn marker_label(&self, id: MarkerId) -> String {
+        match self.project().markers.iter().find(|m| m.id == id) {
+            Some(m) if !m.name.is_empty() => m.name.clone(),
+            Some(m) => self.fmt(m.position),
+            None => format!("{}", id.0),
+        }
     }
 
     /// A required, non-empty range.

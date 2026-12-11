@@ -895,6 +895,95 @@ fn set_markers_in_one_step() {
 }
 
 #[test]
+fn markers_by_id_number_or_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = tone(dir.path(), "show.wav", 12.0);
+    let mut s = Session::new(None);
+    ok(&mut s, json!({"op": "open", "path": wav}));
+    // Added out of order: numbers follow time, not the order of adding.
+    for (at, name) in [(8, "Closer"), (0, "Opener"), (4, "Song"), (6, "Song")] {
+        ok(&mut s, json!({"op": "add_marker", "at": at, "name": name}));
+    }
+    let names = |s: &mut Session| -> Vec<String> {
+        let info = ok(s, json!({"op": "info"}));
+        info["markers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    ok(
+        &mut s,
+        json!({"op": "update_marker", "number": 3, "name": "Ballad"}),
+    );
+    ok(
+        &mut s,
+        json!({"op": "update_marker", "marker_name": "Opener", "name": "Intro"}),
+    );
+    // Number 3 is the second "Song" (at 6 s).
+    assert_eq!(names(&mut s), ["Intro", "Song", "Ballad", "Closer"]);
+    let h = ok(&mut s, json!({"op": "history"}));
+    assert_eq!(
+        h["undo"].as_array().unwrap().last().unwrap(),
+        "Update marker \"Opener\""
+    );
+
+    ok(
+        &mut s,
+        json!({"op": "remove_marker", "marker_name": "Song"}),
+    );
+    let id = ok(&mut s, json!({"op": "info"}))["markers"][0]["id"].clone();
+    ok(&mut s, json!({"op": "remove_marker", "id": id}));
+    assert_eq!(names(&mut s), ["Ballad", "Closer"]);
+
+    // Exactly one way of naming it, and it has to exist and be unique.
+    ok(
+        &mut s,
+        json!({"op": "add_marker", "at": 9, "name": "Closer"}),
+    );
+    let e = |s: &mut Session, req| err_code(s, req);
+    assert_eq!(
+        e(
+            &mut s,
+            json!({"op": "remove_marker", "marker_name": "Closer"})
+        ),
+        "invalid_argument"
+    );
+    assert_eq!(
+        e(&mut s, json!({"op": "remove_marker", "number": 0})),
+        "not_found"
+    );
+    assert_eq!(
+        e(&mut s, json!({"op": "remove_marker", "number": 4})),
+        "not_found"
+    );
+    assert_eq!(
+        e(
+            &mut s,
+            json!({"op": "remove_marker", "marker_name": "Nope"})
+        ),
+        "not_found"
+    );
+    assert_eq!(
+        e(&mut s, json!({"op": "remove_marker", "id": 999_999})),
+        "not_found"
+    );
+    assert_eq!(
+        e(&mut s, json!({"op": "remove_marker"})),
+        "invalid_argument"
+    );
+    assert_eq!(
+        e(
+            &mut s,
+            json!({"op": "remove_marker", "number": 1, "marker_name": "Ballad"})
+        ),
+        "invalid_argument"
+    );
+}
+
+#[test]
 fn a_session_around_an_editors_document_checks_the_editors_file() {
     let dir = tempfile::tempdir().unwrap();
     let wav = tone(dir.path(), "take.wav", 2.0);

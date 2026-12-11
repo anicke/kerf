@@ -39,7 +39,8 @@ EOF
 - A run stops at the first failed operation; with `--save`, what succeeded before it is saved.
   Read the output to see which step failed before running more.
 - Ids (tracks, markers, clips) come from `{"op": "info"}` and stay the same across saves. Run
-  `info` before editing by id.
+  `info` before editing by id. Markers can also be given by `number` (1 for the first in time)
+  or `marker_name`: `{"op": "update_marker", "marker_name": "Song 3", "name": "Head Games"}`.
 - Add `--json` for machine-readable results. Saving fails with `modified` if something else
   changed the project since this call opened it: reopen it rather than forcing.
 - `kerf-cli info/analyze/waveform/export/compare/detect/split` are shortcuts for common jobs;
