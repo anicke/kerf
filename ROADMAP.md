@@ -279,7 +279,9 @@ and matching lyrics and speech by hand.
    intro, with 4 extra lower-confidence starts (was 5 of 8 and 7 extra). A second broadcast,
    not used for tuning: the intro and all 7 songs, nothing extra (was 3). Still open: a crowd
    singalong inside a song looks like a gap; markers can land a few seconds into talk drowned
-   by cheering; a regression test from the broadcasts' features.)
+   by cheering. Regression tests run detection on the measurements of three broadcasts, saved
+   in `kerf-core/tests/fixtures` by `examples/detect_features.rs`: it must find what it finds
+   today, and no fewer of the hand-placed song starts.)
 5. **Voice-over handling in the album workflow:** list detected voice-overs in the Album window
    and `album_summary`, with one-click "cut between songs" (over crowd noise) or "trim with fade"
    (over music at a show's start or end).

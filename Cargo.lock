@@ -2271,6 +2271,7 @@ dependencies = [
  "bytemuck",
  "dirs",
  "flacenc",
+ "flate2",
  "hound",
  "memmap2",
  "metaflac",
